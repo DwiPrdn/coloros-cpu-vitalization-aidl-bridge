@@ -9,7 +9,7 @@ Native **zero-`libc++_shared.so`** C++20 `libbinder_ndk` HAL bridges that restor
 | Binary / Script | AIDL Service / Role | What It Implements |
 |---|---|---|
 | `vendor/odm/bin/hw/vendor.oplus.hardware.urcc-service` | `vendor.oplus.hardware.urcc.IUrcc/default` (V1, hash `cae43655eaf0af39cbb6d273c5e2206eebe33a10`) | Full 14-transaction URCC/UAH controller: CPU cluster `policy0`/`policy6` freq clamps, `top-app`/`foreground`/`background` `cpu.uclamp.min` boosting, GED GPU utilization reporting, and persistent `/data/vendor/urcc/` + `/data/vendor/uah/` rule/telemetry stores. |
-| `vendor/odm/bin/hw/vendor-oplus-hardware-performance-V1-service` | `vendor.oplus.hardware.performance.IPerformance/default` (V2, hash `acb8b4f9dbecfc3818e1b9e0e203b191d2ba7648`) | Intercepting proxy wrapping the stock `vendor-oplus-hardware-performance-V1-service-stock` child process (`AIBinder_associateClass`). Replaces noisy `-38`/`ENODEV` Oplus-kernel-only telemetry with live `/proc/stat` CPU loading (`getHICpuLoading`, `tx=36`), Oswap version (`tx=52`), `/sys/block/zram0/` HybridSwap parameters (`tx=67, 68`), and NandSwap `/proc` I/O (`tx=97, 145`), while forwarding all remaining calls cleanly to `-stock`. |
+| `vendor/odm/bin/hw/vendor-oplus-hardware-performance-V1-service` | `vendor.oplus.hardware.performance.IPerformance/default` (V2, hash `acb8b4f9dbecfc3818e1b9e0e203b191d2ba7648`) | Intercepting proxy wrapping the stock `vendor-oplus-hardware-performance-V1-service-stock` child process (`AIBinder_associateClass`). Includes full **CPU Vitalization telemetry + RAM Expansion (NandSwap / HybridSwap / OSwap)**: live `/proc/stat` `getHICpuLoading` (`tx=36`), Oswap version (`tx=52`), `/sys/block/zram0/` HybridSwap parameters (`tx=67, 68`), NandSwap `/proc` emulation (`tx=97, 145`), and a background `zramWritebackThread()` flushing incompressible (`huge`) & cold (`idle`) zRAM pages to `/data/nandswap/swapfile` (`CONFIG_ZRAM_WRITEBACK`), while forwarding all remaining calls cleanly to `-stock`. |
 | `vendor/odm/bin/oplus_performance.sh` + `oplus_performance.rc` | `lowram_device_setup` oneshot | RAM-tier Dalvik heap setup + temporary ADPF/HWUI boost properties (`debug.hwui.use_hint_manager`, `debug.sf.enable_adpf_cpu_hint`, `debug.hwui.target_cpu_time_percent 80`). |
 
 ---
@@ -127,8 +127,9 @@ Append the contents of [`config/vendor_fs_config.snippet`](config/vendor_fs_conf
    - Note that **both** `vendor-oplus-hardware-performance-V1-service` and `vendor-oplus-hardware-performance-V1-service-stock` MUST be labeled `u:object_r:hal_oplus_performance_default_exec:s0`.
 2. Append [`config/vendor_service_contexts.snippet`](config/vendor_service_contexts.snippet) to `vendor/etc/selinux/vendor_service_contexts`.
 3. Append [`config/vendor_property_contexts.snippet`](config/vendor_property_contexts.snippet) to `vendor/etc/selinux/vendor_property_contexts` (defines `persist.vendor.cos.bridge.debug`).
-4. Merge [`config/selinux_enforcing.cil.snippet`](config/selinux_enforcing.cil.snippet) into `vendor/etc/selinux/vendor_sepolicy.cil` (skip any `(type ...)` already defined in your base policy to avoid duplicate declarations).
-5. Always compile-check your full SELinux policy before repacking `vendor.img`:
+4. Merge [`config/selinux_enforcing.cil.snippet`](config/selinux_enforcing.cil.snippet) into `vendor/etc/selinux/vendor_sepolicy.cil` (includes `hal_urcc_default`, `hal_oplus_performance_default`, `vendor_oplus_performance_shell`, and `nandswap` Enforcing rules; skip any `(type ...)` already defined in your base policy to avoid duplicate declarations).
+5. Append [`config/odm_build.prop.snippet`](config/odm_build.prop.snippet) (`persist.sys.oplus.nandswap.condition=true` & `persist.sys.oplus.nandswap=true`) to `/vendor/odm/etc/build.prop` (and/or `/system_ext/etc/build.prop`) so Settings **RAM Expansion** toggles and `init.oplus.nandswap.sh` attach `/data/nandswap/swapfile` -> `/sys/block/zram0/backing_dev`.
+6. Always compile-check your full SELinux policy before repacking `vendor.img`:
    ```bash
    secilc -M true -G -c 30 \
      system/etc/selinux/plat_sepolicy.cil \
@@ -156,11 +157,15 @@ adb shell service check vendor.oplus.hardware.performance.IPerformance/default
 # 3. Check running processes & CPU/memory footprint
 adb shell "ps -efZ | grep -E 'urcc|performance'"
 
-# 4. Live dumpsys / logs
+# 4. Verify NandSwap / zRAM Writeback (RAM Expansion) is active
+adb shell "cat /sys/block/zram0/backing_dev /sys/block/zram0/bd_stat"
+adb shell "getprop persist.sys.oplus.nandswap; getprop persist.sys.oplus.nandswap.swapsize.curr; getprop persist.sys.oplus.nandswap.err"
+
+# 5. Live dumpsys / logs
 adb shell dumpsys vendor.oplus.hardware.urcc.IUrcc/default
 adb logcat -d -s UrccAidlBridge PerformanceAidlProxy
 
-# 5. Optional: turn on verbose debug logs on boot/runtime (persist prop)
+# 6. Optional: turn on verbose debug logs on boot/runtime (persist prop)
 adb shell setprop persist.vendor.cos.bridge.debug 1
 ```
 
@@ -175,7 +180,8 @@ adb shell setprop persist.vendor.cos.bridge.debug 1
 | `perfhal_aidl` / `OplusNandSwap` logs `-38` (`ENOSYS`) errors | Framework is talking directly to `-stock` instead of proxy, OR stock service started on its own `.rc` overriding AIDL registration. | Check `ps -efZ \| grep performance` — the parent PID should be `PerformanceAidlProxy` (`vendor-oplus-hardware-performance-V1-service`) with `-stock` as child, and only ONE `.rc` registers `IPerformance/default`. |
 | `service check vendor.oplus.hardware.urcc.IUrcc/default` says `not found` | Missing VINTF entry, missing `vendor_service_contexts`, or SELinux blocked `servicemanager` registration. | Verify `vendor.oplus.hardware.urcc-service.xml` is in `/vendor/odm/etc/vintf/manifest/`, `vendor_service_contexts` maps `IUrcc/default` to `hal_urcc_service`, and run `adb shell dmesg \| grep avc` for `hal_urcc_default`. |
 | `URCC` cannot change CPU freq or `uclamp.min` (`EACCES` / `Permission denied`) | `sysfs_devices_system_cpu_31_0` or `cgroup_31_0` write rule missing, OR `chmod 0664` on `boot` failed because service user isn't `root`/group. | Confirm `vendor.oplus.hardware.urcc-service.rc` runs `on boot chmod 0664 ...` and `config/selinux_enforcing.cil.snippet` grants `hal_urcc_default` write access to `sysfs_devices_system_cpu_31_0` and `cgroup_31_0`. |
-| `zram0` writeback / `f2fs` optimization logs `avc: denied` | Missing `sysfs_zram_31_0` / `sysfs_fs_f2fs_31_0` / `sysfs_31_0` write rules in Boot14+ policy. | Include the `; --- Boot14..19 Runtime AVC Fixes ---` block at the bottom of `config/selinux_enforcing.cil.snippet`. |
+| `zram0` writeback / `f2fs` optimization logs `avc: denied` | Missing `sysfs_zram_31_0` / `sysfs_fs_f2fs_31_0` / `sysfs_31_0` / `nandswap` rules in Enforcing policy. | Include both `; --- Boot14..19 Runtime AVC Fixes ---` and `; --- NandSwap / RAM Expansion ---` blocks at the bottom of `config/selinux_enforcing.cil.snippet`. |
+| RAM Expansion toggle disabled or `getOswapVersion` returns `< 2` | `/sys/block/zram0/backing_dev` is `none` (missing `CONFIG_ZRAM_WRITEBACK` in kernel or `persist.sys.oplus.nandswap*` props unset). | Check `cat /sys/block/zram0/backing_dev` & `getprop persist.sys.oplus.nandswap.err` (`0` = OK); apply `config/odm_build.prop.snippet` and ensure your kernel builds `CONFIG_ZRAM_WRITEBACK=y`. |
 | `secilc` fails with `Duplicate declaration` when building `vendor_sepolicy.cil` | Your donor `vendor_sepolicy.cil` already declares `vendor_oplus_prop`, `hal_urcc_default`, or `hal_oplus_performance_service`. | Keep only the `allow` rules and new types (such as `vendor_cos_bridge_prop`) from `config/selinux_enforcing.cil.snippet`, removing duplicate `(type ...)` / `(roletype ...)` lines. |
 | Want silent logs vs verbose trace logs | Controlled via `persist.vendor.cos.bridge.debug` (`bridge_log.h`). | Run `setprop persist.vendor.cos.bridge.debug 1` and restart the service (`stop`/`start`) to see detailed per-transaction traces in `logcat`; set back to `0` for quiet production logs. |
 
